@@ -6,11 +6,21 @@ Node.js developers building LLM scripts, batch tasks, agents, or eval harnesses 
 
 ## 1) Install
 
+Use Node.js 18 or later. In an empty folder, run `npm init -y` first.
+
 ```bash
 npm install llm-keyrot
 ```
 
-## 2) Try without real API keys
+## 2) Try a 429 locally
+
+Save the [README demo](../README.md#try-a-429-locally) as `demo.mjs` next to your app's `package.json`.
+
+```bash
+node demo.mjs
+```
+
+The mock prints a 429, rotates to the backup credential, and prints a 200. To explore rotation and provider fallback in a clone of this repository, run the bundled source examples from its root.
 
 ```bash
 node examples/mock-rotation-demo.js

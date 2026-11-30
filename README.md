@@ -12,9 +12,47 @@ Recover from `429` without adding a gateway: rotate keys, honor `Retry-After`, a
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![dependencies](https://img.shields.io/badge/runtime%20dependencies-0-brightgreen)](package.json)
 
-<img src="./assets/social-preview.jpg" alt="llm-keyrot social preview" width="720" />
-
 </div>
+
+## Install
+
+In a Node.js 18+ project, run this command. If you are starting in an empty folder, run `npm init -y` there first.
+
+```bash
+npm install llm-keyrot
+```
+
+## Try a 429 locally
+
+Save this as `demo.mjs` next to your `package.json`. The mock returns 429 for the first key and 200 for the backup. It runs offline with two demo credentials.
+
+```js
+import { KeyRotator } from 'llm-keyrot'
+import { createRetryInterceptor } from 'llm-keyrot/adapters/http-interceptor.js'
+
+let activeKey = 'demo-primary'
+const rotator = new KeyRotator({
+  providers: { demo: { activeKey, pool: ['demo-backup'] } },
+  onActivate(key) { activeKey = key },
+})
+
+const send = createRetryInterceptor(rotator, 'demo', async () => {
+  const status = activeKey === 'demo-primary' ? 429 : 200
+  console.log(`Mock request returned ${status}`)
+  return { status, body: 'OK' }
+}, { maxRetries: 1 })
+
+await send('https://example.invalid')
+rotator.dispose()
+```
+
+```bash
+node demo.mjs
+```
+
+Look for `Mock request returned 429` followed by `Mock request returned 200`. The rotation log between them shows when the backup took over.
+
+Use the [fetch example](#quickstart-minimal-fetch-integration) to connect a provider. If this solves a problem in your app, [star llm-keyrot on GitHub](https://github.com/caizefan34/llm-keyrot).
 
 `llm-keyrot` is a **provider-agnostic** helper for developers building LLM apps, batch jobs, agents, and eval scripts with Node.js.  
 It keeps retry logic inside your process, with **no runtime dependencies** and **no external key gateway**.
@@ -26,6 +64,8 @@ It keeps retry logic inside your process, with **no runtime dependencies** and *
 - One provider is repeatedly exhausted → temporarily route to a fallback provider/model.
 
 ## 30-second runnable demo (no real API key required)
+
+From the root of a cloned repository, run either example.
 
 ```bash
 node examples/mock-rotation-demo.js
@@ -39,6 +79,7 @@ Both demos are deterministic and safe for a fresh clone.
 ## Table of contents
 
 - [Install](#install)
+- [Try a 429 locally](#try-a-429-locally)
 - [Requirements and safety model](#requirements-and-safety-model)
 - [Quickstart: minimal fetch integration](#quickstart-minimal-fetch-integration)
 - [OpenAI SDK integration](#openai-sdk-integration)
@@ -53,14 +94,6 @@ Both demos are deterministic and safe for a fresh clone.
 - [FAQ](#faq)
 - [Docs and examples](#docs-and-examples)
 
-## Install
-
-```bash
-npm install llm-keyrot
-```
-
-> If this package helps your production scripts, please consider starring the repo and using it from npm.
-
 ## Requirements and safety model
 
 - **Node.js >= 18**
@@ -70,8 +103,11 @@ npm install llm-keyrot
 
 ## Quickstart: minimal fetch integration
 
+Set `OPENAI_API_KEY` and at least one backup key (`OPENAI_KEY_2` or `OPENAI_KEY_3`) to try rotation. The request reads the active credential on each attempt.
+
 ```js
 import { KeyRotator } from 'llm-keyrot'
+import { createRetryInterceptor } from 'llm-keyrot/adapters/http-interceptor.js'
 
 let activeKey = process.env.OPENAI_API_KEY
 
@@ -88,22 +124,22 @@ const rotator = new KeyRotator({
   },
 })
 
-async function callOpenAI(body) {
-  const res = await fetch('https://api.openai.com/v1/chat/completions', {
-    method: 'POST',
+const send = createRetryInterceptor(rotator, 'openai', async (url, options) => {
+  const res = await fetch(url, {
+    ...options,
     headers: {
-      Authorization: '******',
+      Authorization: `Bearer ${activeKey}`,
       'Content-Type': 'application/json',
     },
+  })
+  return { status: res.status, headers: Object.fromEntries(res.headers), body: await res.json() }
+}, { maxRetries: 2 })
+
+function callOpenAI(body) {
+  return send('https://api.openai.com/v1/chat/completions', {
+    method: 'POST',
     body: JSON.stringify(body),
   })
-
-  if (res.status === 429) {
-    const action = await rotator.onRateLimit('openai', { status: 429 })
-    if (action?.kind === 'retry') return callOpenAI(body)
-  }
-
-  return res.json()
 }
 ```
 
@@ -138,22 +174,26 @@ wrapOpenAI(client, rotator, 'openai', { maxRetries: 3 })
 import { KeyRotator } from 'llm-keyrot'
 import { createRetryInterceptor } from 'llm-keyrot/adapters/http-interceptor.js'
 
+let activeKey = process.env.PROVIDER_A_KEY
+
 const rotator = new KeyRotator({
   providers: {
     providerA: {
-      activeKey: process.env.PROVIDER_A_KEY,
+      activeKey,
       pool: [process.env.PROVIDER_A_KEY_2].filter(Boolean),
       cooldownMs: 15_000,
     },
   },
-  onActivate() {},
+  onActivate(nextKey) { activeKey = nextKey },
 })
 
 const sendWithRetry = createRetryInterceptor(
   rotator,
   'providerA',
   async (url, options) => {
-    const res = await fetch(url, options)
+    const headers = new Headers(options?.headers)
+    headers.set('Authorization', `Bearer ${activeKey}`)
+    const res = await fetch(url, { ...options, headers })
     return {
       status: res.status,
       headers: Object.fromEntries(res.headers),

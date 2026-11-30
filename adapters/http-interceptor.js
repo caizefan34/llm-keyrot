@@ -62,7 +62,8 @@ export function parseRetryAfterMs(headers) {
  *
  * @param {import('../lib/index.js').KeyRotator} rotator
  * @param {string} providerId
- * @param {(url: string, options?: object) => Promise<{ status: number, headers?: object, body: any }>} sendRequest
+ * @param {(url: string, options: object|undefined, key?: string) => Promise<{ status: number, headers?: object, body: any }>} sendRequest
+ *   The third argument pins the credential even if request preparation is asynchronous.
  * @param {object} [options]
  * @param {number} [options.maxRetries=3]
  * @param {number} [options.status]  The HTTP status to treat as rate‑limited (default 429).
@@ -75,15 +76,17 @@ export function createRetryInterceptor(rotator, providerId, sendRequest, options
   return async function retryRequest(url, opts) {
     let lastError = null
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      const context = rotator.captureAttempt?.(providerId)
+      const onRateLimit = context?.onRateLimit ?? rotator.onRateLimit.bind(rotator, providerId)
       try {
-        const response = await sendRequest(url, opts)
+        const response = await sendRequest(url, opts, context?.getKey())
         if (response.status !== rateLimitStatus) return response.body
 
-        const action = await rotator.onRateLimit(providerId, {
+        const action = await onRateLimit({
           status: response.status,
           code: response.status === 429 ? 'RATE_LIMIT' : undefined,
           providerRetryAfterMs: parseRetryAfterMs(response.headers),
-        })
+        }, opts?.signal)
 
         if (!action) return response.body  // No recovery — return the error body
         // Continue to retry with the new key
@@ -95,7 +98,7 @@ export function createRetryInterceptor(rotator, providerId, sendRequest, options
           providerRetryAfterMs: parseRetryAfterMs(err?.response?.headers),
         }
         if (!isRateLimited(failure)) throw err
-        const action = await rotator.onRateLimit(providerId, failure)
+        const action = await onRateLimit(failure, opts?.signal)
         if (!action) throw err
       }
     }

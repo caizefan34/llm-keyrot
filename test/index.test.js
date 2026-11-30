@@ -110,6 +110,19 @@ test('rotated-out key is passed to onDeactivate', async () => {
   assert.deepEqual(deactivated, ['key-a'])
 })
 
+test('captureAttempt sees the activated key even when previous-key cleanup fails', async () => {
+  let clientKey = 'key-a'
+  const rotator = new KeyRotator({
+    providers: { p: { activeKey: clientKey, pool: ['key-b'] } },
+    onActivate(key) { clientKey = key },
+    onDeactivate() { throw new Error('cleanup failed') },
+    logger: quiet,
+  })
+  await rotator.onRateLimit('p', { status: 429 })
+  assert.equal(clientKey, 'key-b')
+  assert.equal(rotator.captureAttempt('p').getKey(), clientKey)
+})
+
 test('duplicate pool entries are deduplicated', () => {
   const rotator = new KeyRotator({
     providers: { p: { activeKey: 'key-a', pool: ['key-b'] } },
@@ -220,6 +233,27 @@ test('enters cross-provider fallback after consecutive failures', async () => {
 
 // ─── KeyRotator: concurrency ─────────────────────────────────────────────────
 
+test('a late shorter Retry-After preserves the captured credential’s longer cooldown', async () => {
+  const activations = []
+  const rotator = new KeyRotator({
+    providers: { p: { activeKey: 'key-a', pool: ['key-b'] } },
+    onActivate(key) { activations.push(key) },
+    logger: quiet,
+  })
+  const first = rotator.captureAttempt('p')
+  const late = rotator.captureAttempt('p')
+  assert.ok(!JSON.stringify(late).includes('key-a'))
+  await first.onRateLimit({ status: 429, providerRetryAfterMs: 120_000 })
+  const deadline = rotator._cooldownUntil.get('key-a')
+  assert.ok(Number.isFinite(deadline))
+
+  assert.equal(late.getKey(), 'key-a')
+  const action = await late.onRateLimit({ status: 429, providerRetryAfterMs: 1000 })
+  assert.equal(action?.kind, 'retry')
+  assert.equal(rotator._cooldownUntil.get('key-a'), deadline)
+  assert.deepEqual(activations, ['key-b'])
+})
+
 test('concurrent failures are serialized without unhandled rejections', async () => {
   const activated = []
   const rotator = new KeyRotator({
@@ -240,12 +274,84 @@ test('concurrent failures are serialized without unhandled rejections', async ()
 
 // ─── adapters: retry-after parsing & retry behavior ──────────────────────────
 
+for (const transport of ['HTTP response', 'HTTP exception', 'OpenAI exception']) {
+  test(`${transport}: a late 429 only cools the credential used by that attempt`, async (t) => {
+    let activeKey = 'key-a'
+    const activations = []
+    const rotator = new KeyRotator({
+      providers: { p: { activeKey, pool: ['key-b', 'key-c'], cooldownMs: 60_000 } },
+      onActivate(key) {
+        activeKey = key
+        activations.push(key)
+      },
+      logger: quiet,
+    })
+    t.after(() => rotator.dispose())
+
+    let releaseLateResponse
+    const lateResponse = new Promise(resolve => { releaseLateResponse = resolve })
+    async function upstream(request) {
+      const sentKey = activeKey
+      if (request === 'late' && sentKey === 'key-a') await lateResponse
+      if (sentKey === 'key-a' || (request === 'limit-b' && sentKey === 'key-b')) {
+        if (transport === 'HTTP response') return { status: 429 }
+        throw Object.assign(new Error('rate limited'), { status: 429 })
+      }
+      return { status: 200, body: sentKey }
+    }
+
+    let send
+    if (transport === 'OpenAI exception') {
+      const completions = {
+        async create(request) { return (await upstream(request)).body },
+      }
+      const client = { chat: { completions } }
+      wrapOpenAI(client, rotator, 'p', { maxRetries: 1 })
+      send = client.chat.completions.create
+    } else {
+      send = createRetryInterceptor(rotator, 'p', upstream, { maxRetries: 1 })
+    }
+
+    // Both requests were sent with A. Allow the first 429 to rotate to B
+    // and finish its retry before delivering the outstanding 429 for A.
+    const late = send('late')
+    assert.equal(await send('first'), 'key-b')
+    releaseLateResponse()
+    assert.equal(await late, 'key-b')
+    assert.deepEqual(activations, ['key-b'])
+
+    assert.equal(await send('limit-b'), 'key-c')
+    assert.deepEqual(activations, ['key-b', 'key-c'])
+  })
+}
+
 test('parseRetryAfterMs supports retry-after-ms, seconds, and HTTP date', () => {
   assert.equal(parseRetryAfterMs({ 'retry-after-ms': '1500' }), 1500)
   assert.equal(parseRetryAfterMs({ 'Retry-After': '2' }), 2000)
   const future = new Date(Date.now() + 2500).toUTCString()
   const parsed = parseRetryAfterMs({ 'retry-after': future })
   assert.ok(parsed >= 1000 && parsed <= 3000, `expected a positive delay from HTTP-date, got ${parsed}`)
+})
+
+test('HTTP request preparation keeps its captured key across an await', async () => {
+  const rotator = new KeyRotator({
+    providers: { p: { activeKey: 'key-a', pool: ['key-b'] } },
+    onActivate() {},
+    logger: quiet,
+  })
+  let finishPreparation
+  const preparation = new Promise(resolve => { finishPreparation = resolve })
+  const send = createRetryInterceptor(rotator, 'p', async (request, options, key) => {
+    if (request === 'delayed') await preparation
+    if (request === 'rotate' && key === 'key-a') return { status: 429 }
+    const headers = new Headers({ Authorization: `Bearer ${key}` })
+    return { status: 200, body: headers.get('Authorization') }
+  })
+
+  const delayed = send('delayed')
+  assert.equal(await send('rotate'), 'Bearer key-b')
+  finishPreparation()
+  assert.equal(await delayed, 'Bearer key-a')
 })
 
 test('http interceptor enforces maxRetries and keeps non-429 errors', async () => {

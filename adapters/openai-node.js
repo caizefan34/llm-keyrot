@@ -30,6 +30,13 @@
 import { isRateLimited } from '../lib/index.js'
 import { parseRetryAfterMs } from './http-interceptor.js'
 
+function hasAuthOverride(headers) {
+  if (!headers) return false
+  if (typeof headers.has === 'function') return headers.has('authorization') || headers.has('api-key')
+  const names = Array.isArray(headers) ? headers.map(([name]) => name) : Object.keys(headers)
+  return names.some(name => ['authorization', 'api-key'].includes(name.toLowerCase()))
+}
+
 /**
  * Wrap an OpenAI client instance so chat completion calls automatically retry
  * with a rotated key on rate‑limit errors.
@@ -43,19 +50,27 @@ import { parseRetryAfterMs } from './http-interceptor.js'
  */
 export function wrapOpenAI(client, rotator, providerId, options = {}) {
   const maxRetries = options.maxRetries ?? 3
-  const originalCreate = client.chat.completions?.create?.bind
+  const completions = client.chat?.completions
+  const originalCreate = completions?.create
 
   if (typeof originalCreate !== 'function') {
     throw new Error('wrapOpenAI: client.chat.completions.create not found — is the OpenAI SDK imported?')
   }
 
-  const _origCreate = client.chat.completions.create.bind(client.chat.completions)
-
-  client.chat.completions.create = async function wrappedCreate(...args) {
+  completions.create = async function wrappedCreate(...args) {
+    // A caller-supplied credential is outside this pool.
+    if (hasAuthOverride(args[1]?.headers)) return originalCreate.apply(completions, args)
     let lastError = null
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      const context = rotator.captureAttempt?.(providerId)
+      const key = context?.getKey()
       try {
-        return await _origCreate(...args)
+        // The SDK builds auth headers asynchronously. Give this attempt a
+        // client with a fixed credential, preserving its request options.
+        const resource = key && typeof client.apiKey === 'string' && typeof client.withOptions === 'function'
+          ? client.withOptions({ apiKey: key }).chat.completions
+          : completions
+        return await originalCreate.apply(resource, args)
       } catch (err) {
         lastError = err
 
@@ -65,11 +80,12 @@ export function wrapOpenAI(client, rotator, providerId, options = {}) {
         const failure = {
           status,
           code,
-          providerRetryAfterMs: parseRetryAfterMs(err?.response?.headers),
+          providerRetryAfterMs: parseRetryAfterMs(err?.headers ?? err?.response?.headers),
         }
         if (!isRateLimited(failure)) throw err  // Non‑retryable — rethrow
 
-        const action = await rotator.onRateLimit(providerId, failure)
+        const onRateLimit = context?.onRateLimit ?? rotator.onRateLimit.bind(rotator, providerId)
+        const action = await onRateLimit(failure, args[1]?.signal)
 
         if (!action) throw err  // No recovery path
         // Continue to retry with the new key

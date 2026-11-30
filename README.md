@@ -74,6 +74,24 @@ node examples/mock-fallback-demo.js
 
 Both demos are deterministic and safe for a fresh clone.
 
+### Replay overlapping requests
+
+From a checkout of this revision, run the batch example below. The concurrent request API and replay first appear in `0.3.0-beta.1`.
+
+```bash
+node examples/concurrent-429-demo.js
+```
+
+In a project with the beta installed, run `node node_modules/llm-keyrot/examples/concurrent-429-demo.js`. The stable `0.2.0` package predates this example.
+
+Two tasks start on credential A. The first 429 activates B. After B succeeds, the second task receives its original 429 from A and retries on B. A third task then gets a fresh 429 on B and retries on C. The demo checks all six attempts and prints only slot labels.
+
+| Task | First attempt | Retry |
+| --- | --- | --- |
+| 1 | A → 429 | B → 200 |
+| 2 | A → late 429 | B → 200 |
+| 3 | B → 429 | C → 200 |
+
 ---
 
 ## Table of contents
@@ -150,7 +168,7 @@ import OpenAI from 'openai'
 import { KeyRotator } from 'llm-keyrot'
 import { wrapOpenAI } from 'llm-keyrot/adapters/openai-node.js'
 
-const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY })
+const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY, maxRetries: 0 })
 
 const rotator = new KeyRotator({
   providers: {
@@ -167,6 +185,8 @@ const rotator = new KeyRotator({
 
 wrapOpenAI(client, rotator, 'openai', { maxRetries: 3 })
 ```
+
+Setting the SDK's `maxRetries` to zero gives the wrapper control of the retry budget. For concurrent static API-key requests, use a client with `withOptions` (tested with `openai@7.65.0`): each attempt gets its own fixed SDK credential. Per-request `Authorization` or `api-key` headers use the caller's authentication directly.
 
 ## Generic HTTP / axios style integration
 
@@ -250,6 +270,8 @@ console.log(rotator.getRoute('openai', 'gpt-4o-mini'))
 - `rotator.isInFallback(provider)` → whether provider is in fallback mode.
 - `rotator.dispose()` → cancel fallback timers and waiting cooldown retries.
 
+On the current GitHub revision, custom transports can call `rotator.captureAttempt(provider)` immediately before sending. Build the auth header with `attempt.getKey()` and report a 429 through `await attempt.onRateLimit(failure, signal)`. Capture a fresh handle for every retry. The HTTP interceptor passes the captured key as the third argument to `sendRequest(url, options, key)`; use that argument when preparing headers asynchronously. Existing two-argument callbacks can still read their active credential synchronously at dispatch.
+
 ## Error handling, retry limit, and idempotency
 
 - `createRetryInterceptor(..., { maxRetries })` and `wrapOpenAI(..., { maxRetries })` enforce a maximum retry count.
@@ -269,6 +291,7 @@ console.log(rotator.getRoute('openai', 'gpt-4o-mini'))
 ## Performance and behavior boundaries
 
 - Rotation state is in-process memory only.
+- Credentials that share an exhausted quota can receive the same 429. For example, OpenAI enforces project and organization limits; waiting for recovery or routing to an independently available deployment is appropriate. [OpenAI rate limits](https://developers.openai.com/api/docs/guides/rate-limits)
 - Rotation is serialized per provider to avoid concurrent key activation races.
 - Cooldown hints are clamped to a safe range in core logic.
 - Fallback mode auto-recovers after a timer; it is not a permanent circuit breaker.

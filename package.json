@@ -1,6 +1,6 @@
 {
   "name": "llm-keyrot",
-  "version": "0.2.0",
+  "version": "0.3.0-beta.1",
   "description": "Zero-dependency, in-process API key rotation for LLM providers with 429 recovery and optional cross-provider fallback.",
   "type": "module",
   "main": "lib/index.js",
@@ -16,6 +16,7 @@
   "files": [
     "lib",
     "adapters",
+    "examples/concurrent-429-demo.js",
     "LICENSE",
     "README.md",
     "CHANGELOG.md"

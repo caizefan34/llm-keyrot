@@ -18,3 +18,22 @@ jobs:
         with:
           node-version: ${{ matrix.node-version }}
       - run: npm test
+
+  packed-openai:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Test the installed package with the OpenAI SDK
+        run: |
+          archive=$(npm pack --silent --pack-destination "$RUNNER_TEMP")
+          consumer="$RUNNER_TEMP/llm-keyrot-consumer"
+          mkdir "$consumer"
+          cp test/packed-openai.mjs "$consumer/"
+          cd "$consumer"
+          npm init -y
+          npm install --prefix "$consumer" --ignore-scripts --no-audit --no-fund "$RUNNER_TEMP/$archive" openai@7.65.0
+          node --test packed-openai.mjs
+          node node_modules/llm-keyrot/examples/concurrent-429-demo.js
